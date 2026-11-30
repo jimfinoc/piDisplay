@@ -3,6 +3,9 @@ from dotenv import load_dotenv
 import os
 import json
 import sys
+from dotenv import load_dotenv
+
+load_dotenv(".env")
 
 class RedisConnection:
     stock_prices = {}
@@ -13,6 +16,7 @@ class RedisConnection:
         self.redis_port = os.getenv("redis_database_port")
         self.redis_password = os.getenv("redis_database_password")
         self._connection = None
+        self.last_three = os.getenv("last_three")
 
     def connect(self):
         try:
@@ -35,6 +39,9 @@ class RedisConnection:
             return True
         else: 
             return False
+
+    def get(self,redis_key):
+        return self._connection.get(redis_key)
            
     def set(self,key,value,seconds=60):
         self._connection.set(key,value,seconds)
@@ -83,7 +90,7 @@ class RedisConnection:
     def return_positions(self, type = "all"):
         # returnData = []
         return_data = set()
-        positions_details = self.return_details("My:positions_details")
+        positions_details = self.return_details(f"My:{self.last_three}:positions_details")
         for each in positions_details["securitiesAccount"]["positions"]:
             if type == "all" or type == "option":
                 if each["instrument"]["assetType"] == "OPTION":
