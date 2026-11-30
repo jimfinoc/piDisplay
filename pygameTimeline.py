@@ -18,6 +18,11 @@ import copy
 import argparse
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv(".env")
+last_three = os.getenv("last_three")
+
 time_between_redis_pulls = 1
 time_to_show_text = 2
 
@@ -313,7 +318,6 @@ if __name__ == '__main__':
                             equities.append(each)
                 except:
                     pass
-                    # prRed("Cannot load options from My:positions_details")
             elif 'Both' in args.portfolio:
                 for each in myRedis.return_positions("stock"):
                     if each in redisMyQuotes:
@@ -409,7 +413,7 @@ if __name__ == '__main__':
 
                 # order_details
 
-            position_details = myRedis.return_details("My:positions_details")
+            position_details = myRedis.return_details(f"My:{last_three}:positions_details")
             # prGreen(f'position_details: {position_details}')
 
             if position_details:
@@ -823,14 +827,13 @@ if __name__ == '__main__':
                         orders_details_button.load_text("Please load My:orders_details into Redis.")
                     orders_details_button.draw(display_surface)
 
-                if not myRedis.exists("My:positions_details"):
+                if not myRedis.exists(f"My:{last_three}:positions_details"):
                     Error = True
-                    # prRed("My:positions_details not in redis, run the following:  redisSet")
                     positions_details_button.load_font(font2)
                     if myRedis.exists("Requested:positions_details"):
-                        positions_details_button.load_text("Requested My:positions_details.",yellow)
+                        positions_details_button.load_text(f"Requested My:{last_three}:positions_details.",yellow)
                     else:
-                        positions_details_button.load_text("Please load My:positions_details into Redis.")
+                        positions_details_button.load_text(f"Please load My:{last_three}:positions_details into Redis.")
                     positions_details_button.draw(display_surface)
 
                 if not myRedis.exists("All:stock_option_dates"):
