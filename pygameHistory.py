@@ -3,17 +3,10 @@ import datetime
 import time
 import random
 import math
-# from threading import Thread, Event
-from multiprocessing import Process, Value, Manager, Lock
-from ctypes import c_char_p
+import glob
+import platform
+from multiprocessing import Process, Value, Manager
 import json
-# from stockDataFunctions import return_details
-# from stockDataFunctions import return_positions
-# from stockDataFunctions import return_orders
-from stockDataFunctions import RedisConnection
-myRedis = RedisConnection()
-myRedis.connect()
-
 import copy
 import argparse
 import os
@@ -22,170 +15,205 @@ from dotenv import load_dotenv
 load_dotenv(".env")
 last_three = os.getenv("last_three")
 
-
 SerialModuleEnabled = False
 UDPacketModuleEnabled = False
-UDP_ip = "127.0.0.1"  # Example: localhost
-UDP_port = 12345     # Example port
-
+UDP_ip = "0.0.0.0"
+UDP_port = 12345
 
 time_between_redis_pulls = 1
 time_to_show_text = 2
 
-textPortfolioSetTime = time.time()
-textSortSetTime = time.time()
-textAutoCheckTime = time.time()
-textStockSetTime = time.time()
-
 parser = argparse.ArgumentParser()
-parser.add_argument("-s", "--sort", choices=['Name','Percent'], default=['Name'], help="Sort stocks by Name")
-parser.add_argument("-p", "--portfolio", choices=['All','Stocks','Options','Both','Speculation','Others'], default=['Options'], help="Who's portfolio to show")
-parser.add_argument("-e", "--equity", type=str, default="", help="This should be a stock (equity) symbol, if an equity is entered, the auto function will be overridden 'No'")
-parser.add_argument("-a", "--auto", choices=['Yes','No','Sync'], default=["Sync"], help="automatically select the next stock after a few seconds of inactivity")
-parser.add_argument("-r", "--refresh", type=float, default=10, help="time in seconds to advance to the next stock")
+parser.add_argument("-s", "--sort", choices=['Name', 'Percent'], default='Name', help="Sort stocks by Name or Percent")
+parser.add_argument("-p", "--portfolio", choices=['All', 'Stocks', 'Options', 'Both', 'Speculation', 'Others'], default='Options', help="Which portfolio to show")
+parser.add_argument("-e", "--equity", type=str, default="", help="Stock (equity) symbol; overrides auto mode if specified")
+parser.add_argument("-a", "--auto", choices=['Yes', 'No', 'Sync'], default='Sync', help="Automatically select next stock or sync via Serial/UDP")
+parser.add_argument("-r", "--refresh", type=float, default=10.0, help="Time in seconds to advance to the next stock")
+parser.add_argument("--serial-port", type=str, default="", help="Explicit serial port path (auto-detected if omitted)")
+parser.add_argument("--baudrate", type=int, default=9600, help="Serial baud rate")
 args = parser.parse_args()
 
-# Normalize CLI arguments to lists so internal handling is consistent
-if isinstance(args.sort, str):
-    args.sort = [args.sort]
-if isinstance(args.portfolio, str):
-    args.portfolio = [args.portfolio]
-if isinstance(args.auto, str):
-    args.auto = [args.auto]
+# Normalize CLI args into lists for compatibility with toggle logic
+args.sort = [args.sort] if isinstance(args.sort, str) else args.sort
+args.portfolio = [args.portfolio] if isinstance(args.portfolio, str) else args.portfolio
+args.auto = [args.auto] if isinstance(args.auto, str) else args.auto
 
 if args.equity:
-    args.equity = [args.equity.upper()]
+    args.equity = [args.equity.strip().upper()]
     args.auto = ['No']
 else:
     args.equity = []
 
-if not os.path.isfile(".env"): 
-    print("No .env file found, please create one with your API keys")
-    quit()
 
-def prRed(skk): print("\033[91m {}\033[00m" .format(skk))
-def prGreen(skk): print("\033[92m {}\033[00m" .format(skk))
-def prYellow(skk): print("\033[93m {}\033[00m" .format(skk))
-def prLightPurple(skk): print("\033[94m {}\033[00m" .format(skk))
-def prPurple(skk): print("\033[95m {}\033[00m" .format(skk))
-def prCyan(skk): print("\033[96m {}\033[00m" .format(skk))
-def prBlue(skk): print("\033[94m {}\033[00m" .format(skk))
-def prBlack(skk): print("\033[98m {}\033[00m" .format(skk))
+def prRed(skk): print(f"\033[91m {skk}\033[00m")
+def prGreen(skk): print(f"\033[92m {skk}\033[00m")
+def prYellow(skk): print(f"\033[93m {skk}\033[00m")
+def prCyan(skk): print(f"\033[96m {skk}\033[00m")
+
+
+def load_font(size):
+    try:
+        return pygame.font.Font('freesansbold.ttf', size)
+    except Exception:
+        return pygame.font.SysFont('DejaVuSans,Helvetica,Arial', size, bold=True)
+
+
+def detect_serial_port(explicit_port=""):
+    if explicit_port:
+        return explicit_port
+    system = platform.system()
+    candidates = []
+    if system == "Darwin":
+        candidates.extend(sorted(glob.glob("/dev/cu.usbserial*")))
+        candidates.extend(sorted(glob.glob("/dev/cu.usbmodem*")))
+    else:
+        for fixed in ["/dev/serial0", "/dev/ttyS0", "/dev/ttyAMA0"]:
+            if os.path.exists(fixed):
+                candidates.append(fixed)
+        candidates.extend(sorted(glob.glob("/dev/ttyUSB*")))
+        candidates.extend(sorted(glob.glob("/dev/ttyACM*")))
+    return candidates[0] if candidates else None
+
 
 def redisPullDataFunction(lock, shared_dict, stop_threads):
-    pullcount = 0
+    from stockDataFunctions import RedisConnection
+    worker_redis = RedisConnection()
+    worker_redis.connect()
+
     local_stop = False
-    start = time.time()
+    start = 0.0  # Pull immediately on startup
     while not local_stop:
-        if time.time() - start > time_between_redis_pulls:
+        if time.time() - start >= time_between_redis_pulls:
+            start = time.time()
+            try:
+                temp = worker_redis.return_details("My:quotes")
+                with lock:
+                    local_stop = stop_threads.value
+                    if temp is not None:
+                        shared_dict.clear()
+                        shared_dict.update(temp)
+            except Exception as exc:
+                prRed(f"Redis worker pull error: {exc}")
+                with lock:
+                    local_stop = stop_threads.value
+        else:
             with lock:
                 local_stop = stop_threads.value
-                start = time.time()
-                temp = myRedis.return_details("My:quotes")
-                if temp is not None:
-                    shared_dict.clear()
-                    shared_dict.update(temp)
+            time.sleep(0.05)
     prRed('Stop printing')
 
+
 if __name__ == '__main__':
-    print('args.sort', args.sort)
-    print('args.portfolio', args.portfolio)
-    print('args.equity', args.equity)
-    print('args.auto', args.auto)
-    print('args.refresh', args.refresh)
+    if not os.path.isfile(".env"):
+        print("No .env file found, please create one with your API keys")
+        raise SystemExit(1)
+
+    from stockDataFunctions import RedisConnection
+    myRedis = RedisConnection()
+    myRedis.connect()
+
+    current_os = platform.system()
+    print('OS:', current_os)
+    print('args.sort:', args.sort)
+    print('args.portfolio:', args.portfolio)
+    print('args.equity:', args.equity)
+    print('args.auto:', args.auto)
+    print('args.refresh:', args.refresh)
     print()
+
+    ser = None
+    sock = None
 
     try:
         import serial
-        print("Serial module enabled.")
+        port_path = detect_serial_port(args.serial_port)
+        if not port_path:
+            raise FileNotFoundError("No serial device found")
+        ser = serial.Serial(port_path, args.baudrate, timeout=0)
         SerialModuleEnabled = True
-        ser = serial.Serial('/dev/ttyS0', 9600, timeout=1)
+        print(f"Serial module enabled on {port_path} @ {args.baudrate}.")
 
         def receive_data():
-            if ser.in_waiting > 0:
-                received_bytes = ser.readline() # Read until newline or timeout
+            if ser and ser.in_waiting > 0:
+                received_bytes = ser.readline()
                 try:
-                    decoded_data = received_bytes.decode('utf-8').strip()
-                    print(f"Received: {decoded_data}")
-                    return decoded_data
+                    decoded_data = received_bytes.decode('utf-8').strip().upper()
+                    if decoded_data:
+                        print(f"Received Serial: {decoded_data}")
+                        return decoded_data
                 except UnicodeDecodeError:
                     print(f"Received non-UTF-8 data: {received_bytes}")
             return None
-    except ImportError:
-        print("Serial module not found. Not communicating via serial.")
+    except Exception as serial_err:
+        print(f"Serial unavailable ({serial_err}). Falling back to UDP.")
         try:
             import socket
-            print("UDP Socket module enabled.")
-            UDPacketModuleEnabled = True
-
-            # Create a UDP socket
-            sock = socket.socket(socket.AF_INET,  # Internet
-                                socket.SOCK_DGRAM) # UDP
-
-            # Bind the socket to the address and port
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((UDP_ip, UDP_port))
-            sock.settimeout(0)
-
-            print(f"Listening for UDP packets on {UDP_ip}:{UDP_port}")
-
-        except OSError:
-            print("UDP Socket error. Not communicating via UDP.")
-
-        except ImportError:
-            print("Socket module not found. Not communicating via UDP.")
-        print()
+            sock.setblocking(False)
+            UDPacketModuleEnabled = True
+            print(f"UDP Socket module enabled. Listening on {UDP_ip}:{UDP_port}")
+        except Exception as udp_err:
+            print(f"UDP Socket unavailable ({udp_err}). Not communicating via UDP.")
+    print()
 
     pygame.init()
     pygame.display.set_caption("Stock History Viewer")
 
+    textPortfolioSetTime = 0.0
+    textSortSetTime = 0.0
+    textAutoCheckTime = 0.0
+    textStockSetTime = 0.0
+    last_stock_change_time = time.time()
+
     with Manager() as manager:
         temp_dict = manager.dict()
-        lock = manager.Lock()        
+        lock = manager.Lock()
 
         stop_threads = Value('b', False)
         p1 = Process(target=redisPullDataFunction, args=(lock, temp_dict, stop_threads))
         p1.start()
 
-        print()
         size = pygame.display.get_desktop_sizes()
-        if size[0] == (3440,1440):
+        primary_size = size[0] if size else (800, 480)
+        if primary_size == (3440, 1440):
             my_screen_size = 10
             my_screen = "Widescreen Big Monitor"
-        elif size[0] == (1920,1080):
+        elif primary_size == (1920, 1080):
             my_screen_size = 11
-            my_screen = "Standard  Monitor"
-        elif size[0] == (800,480) or size[0] == (480,800):
+            my_screen = "Standard Monitor"
+        elif primary_size in [(800, 480), (480, 800)]:
             my_screen_size = 21
             my_screen = "Pi Touchscreen 1 Monitor"
-        elif size[0] == (1280,720) or size[0] == (720,1280):
+        elif primary_size in [(1280, 720), (720, 1280)]:
             my_screen_size = 22
             my_screen = "Pi Touchscreen 2 Monitor"
         else:
             my_screen_size = 0
-            my_screen = "an 'I'm not sure' Monitor"
+            my_screen = "Standard / Custom Window"
 
         print("Looks like you are using a", my_screen)
-        print("Your screen size is ",size[0])
-        time.sleep(2)
+        print("Your screen size is", primary_size)
 
-        if my_screen_size == 21 or my_screen_size == 22:
+        # Fullscreen only on Linux (Raspberry Pi OS) touchscreens; windowed on macOS
+        if current_os == "Linux" and my_screen_size in (21, 22):
             flags = pygame.FULLSCREEN
-            screen_width=0
-            screen_height=0
+            screen_width = 0
+            screen_height = 0
             pygame.mouse.set_visible(False)
         else:
-            flags = pygame.SHOWN | pygame.RESIZABLE
-            screen_width=800
-            screen_height=480
+            flags = pygame.RESIZABLE
+            screen_width = 800
+            screen_height = 480
 
-        display_surface = pygame.display.set_mode([screen_width, screen_height],flags)
-
+        display_surface = pygame.display.set_mode((screen_width, screen_height), flags)
+        pygame.event.pump()  # Ensure macOS Cocoa/Metal registers and presents the window immediately
         print(pygame.display.Info())
+
         surface_x, surface_y = display_surface.get_size()
-        print('surface_x')
-        print(surface_x)
-        print('surface_y')
-        print(surface_y)
+        print('surface_x:', surface_x, 'surface_y:', surface_y)
+
         white = (255, 255, 255)
         yellow = (255, 255, 0)
         red = (128, 0, 0)
@@ -193,97 +221,73 @@ if __name__ == '__main__':
         blue = (0, 0, 128)
         cyan = (0, 255, 255)
         black = (0, 0, 0)
-        color = {}
-        color[0]=black
-        color[1]=white
-        color[2]=red
-        color[3]=green
-        color[4]=blue
-        stock_color = {}
-        stock_color[0] = (255*10/10,0,0)
-        stock_color[1] = (255*9/10,0,0)
-        stock_color[2] = (255*8/10,0,0)
-        stock_color[3] = (255*7/10,0,0)
-        stock_color[4] = (255*6/10,0,0)
-        stock_color[5] = (255*5/10,0,0)
-        stock_color[6] = (255*4/10,0,0)
-        stock_color[7] = (255*3/10,0,0)
-        stock_color[8] = (255*2/10,0,0)
-        stock_color[9] = (255*1/10,0,0)
-
-        stock_color[10] = black
-
-        stock_color[11] = (0,255*1/10,0)
-        stock_color[12] = (0,255*2/10,0)
-        stock_color[13] = (0,255*3/10,0)
-        stock_color[14] = (0,255*4/10,0)
-        stock_color[15] = (0,255*5/10,0)
-        stock_color[16] = (0,255*6/10,0)
-        stock_color[17] = (0,255*7/10,0)
-        stock_color[18] = (0,255*8/10,0)
-        stock_color[19] = (0,255*9/10,0)
-        stock_color[20] = (0,255*10/10,0)
+        background = black
 
         done = False
         clock = pygame.time.Clock()
         moving_x = 0
         moving_y = 0
-        test_x = 5 / 800 * surface_x
-        test_y = 450 / 480 * surface_y
-        displayStock = ""
+        displayStock = None
         highPrice = 0
         lowPrice = 0
         stock_52_week_high = 0
         stock_52_week_low = 0
         currentPrice = 0
         largestDate = 0
-
-        current_year = 0
         last_year = 0
-        years = []
-        all_option_dates = []
 
-        default_timecheck = int(datetime.datetime.now().timestamp()*1000)
         stock_history = myRedis.return_details("My:stock_history") or {}
-        if stock_history:
-            random_key = random.choice(list(stock_history.keys()))
-            stock_history_candles = stock_history.get(random_key, {}).get('candles', [])
-            for each in stock_history_candles:
-                if each['datetime'] < default_timecheck:
-                    default_timecheck = each['datetime']
-
+        last_history_refresh = time.time()
         last_received_message = None
-        last_stock_change_time = time.time()
 
         while not done:
             clock.tick(30)
             today = datetime.date.today()
+            one_year_ago_date = today - datetime.timedelta(days=365)
+            one_year_ago_ms = int(
+                datetime.datetime(
+                    one_year_ago_date.year,
+                    one_year_ago_date.month,
+                    one_year_ago_date.day,
+                    0, 0, 0
+                ).timestamp() * 1000
+            )
             current_year = today.year
             years = [current_year]
             equities = []
             redisFilterData = {}
+
             with lock:
                 redisAllDataPull = copy.deepcopy(dict(temp_dict))
+
+            if time.time() - last_history_refresh > 30:
+                refreshed_history = myRedis.return_details("My:stock_history")
+                if refreshed_history:
+                    stock_history = refreshed_history
+                last_history_refresh = time.time()
 
             if SerialModuleEnabled:
                 received_message = receive_data()
                 if received_message:
-                    last_received_message = received_message.upper()
-            if UDPacketModuleEnabled:
+                    last_received_message = received_message
+
+            if UDPacketModuleEnabled and sock is not None:
                 try:
-                    data, addr = sock.recvfrom(64)
-                    received_message = data.decode('utf-8').strip()
+                    data, addr = sock.recvfrom(1024)
+                    received_message = data.decode('utf-8').strip().upper()
                     print(f"Received UDP packet: {received_message} from {addr}")
                     if received_message:
-                        last_received_message = received_message.upper()
-                except socket.error:
+                        last_received_message = received_message
+                except BlockingIOError:
+                    pass
+                except Exception:
                     pass
 
             list_of_symbol_open_orders = []
-            My_open_orders = myRedis.return_orders("open")
+            My_open_orders = myRedis.return_orders("open") or []
             for each in My_open_orders:
-                for each_leg in each["orderLegCollection"]:
-                    if each_leg["orderLegType"] == "OPTION":
+                for each_leg in each.get("orderLegCollection", []):
+                    if each_leg.get("orderLegType") == "OPTION":
                         list_of_symbol_open_orders.append(each_leg["instrument"]["symbol"])
 
             if 'All' in args.portfolio:
@@ -291,52 +295,48 @@ if __name__ == '__main__':
                     redisFilterData[each] = redisAllDataPull[each]
                     equities.append(each)
             elif 'Stocks' in args.portfolio:
-                for each in myRedis.return_positions("stock"):
+                for each in (myRedis.return_positions("stock") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
             elif 'Options' in args.portfolio:
-                for each in myRedis.return_positions("option"):
+                for each in (myRedis.return_positions("option") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
             elif 'Both' in args.portfolio:
-                for each in myRedis.return_positions("stock"):
+                for each in (myRedis.return_positions("stock") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
-                for each in myRedis.return_positions("option"):
+                for each in (myRedis.return_positions("option") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
             elif 'Speculation' in args.portfolio:
-                for each in myRedis.return_details("My:speculation_stocks"):
+                for each in (myRedis.return_details("My:speculation_stocks") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
             elif 'Others' in args.portfolio:
-                for each in myRedis.return_details("My:other_stocks"):
+                for each in (myRedis.return_details("My:other_stocks") or []):
                     if each in redisAllDataPull:
                         redisFilterData[each] = redisAllDataPull[each]
                         equities.append(each)
 
-            # Deduplicate and sort according to args.sort
             unique_equities = set(equities)
             if 'Percent' in args.sort:
-                sorted_items = sorted(
-                    (redisFilterData[sym] for sym in unique_equities if sym in redisFilterData),
-                    key=lambda item: item.get("change_percent", 0),
+                equities = sorted(
+                    unique_equities,
+                    key=lambda sym: redisFilterData.get(sym, {}).get("change_percent", 0),
                     reverse=True
                 )
-                equities = [item["symbol"] for item in sorted_items]
             else:
                 equities = sorted(unique_equities)
 
             ################################################################
-            # THIS IS WHERE WE CALCULATE THE DATA TO BE DISPLAYED
+            # SYNC, AUTO-SCROLL, AND EQUITY SELECTION LOGIC
             ################################################################
-
-            # Apply incoming Sync message when one arrives, without locking out manual scrolling
             if (SerialModuleEnabled or UDPacketModuleEnabled) and 'Sync' in args.auto:
                 if last_received_message:
                     if last_received_message in equities:
@@ -344,6 +344,9 @@ if __name__ == '__main__':
                             args.equity = [last_received_message]
                             textStockSetTime = time.time()
                             last_stock_change_time = time.time()
+                            prGreen(f"Synced to {last_received_message}")
+                    else:
+                        prYellow(f"Received {last_received_message}, not in current portfolio ({args.portfolio[0]})")
                     last_received_message = None
 
             if equities:
@@ -351,7 +354,6 @@ if __name__ == '__main__':
                     args.equity = [equities[0]]
                     last_stock_change_time = time.time()
 
-                # Auto-advance stock when auto-scrolling is enabled ('Yes')
                 if 'Yes' in args.auto and (time.time() - last_stock_change_time >= float(args.refresh)):
                     index = (equities.index(args.equity[0]) + 1) % len(equities)
                     args.equity = [equities[index]]
@@ -363,121 +365,108 @@ if __name__ == '__main__':
             else:
                 displayStock = None
 
-            if displayStock is None:
+            if displayStock is None or displayStock not in redisAllDataPull:
                 highPrice = 0
                 lowPrice = 0
                 stock_52_week_high = 0
                 stock_52_week_low = 0
                 currentPrice = 0
             else:
-                highPrice = redisAllDataPull[displayStock]['52_week_high']
-                lowPrice = redisAllDataPull[displayStock]['52_week_low']
-                stock_52_week_high = redisAllDataPull[displayStock]['52_week_high']
-                stock_52_week_low = redisAllDataPull[displayStock]['52_week_low']
-                currentPrice = redisAllDataPull[displayStock]['price']
+                quote_data = redisAllDataPull[displayStock]
+                highPrice = quote_data.get('52_week_high', 0)
+                lowPrice = quote_data.get('52_week_low', 0)
+                stock_52_week_high = quote_data.get('52_week_high', 0)
+                stock_52_week_low = quote_data.get('52_week_low', 0)
+                currentPrice = quote_data.get('price', 0)
             largestDate = 0
 
-            positions_details = myRedis.return_details(f"My:{last_three}:positions_details")
-            if positions_details and "securitiesAccount" in positions_details:
-                for each in positions_details["securitiesAccount"].get("positions", []):
-                    if each["instrument"]["assetType"] == "OPTION":
-                        if each["instrument"]["underlyingSymbol"] == displayStock:
-                            optionSymbol = each["instrument"]["symbol"]
-                            strike = float(optionSymbol[13:21])/1000
-                            highPrice = max(highPrice, strike)
-                            lowPrice = min(lowPrice, strike)
-                            expirationDate = optionSymbol[6:12]
-                            largestDate = str(max(int(largestDate), int(expirationDate)))
-                            last_year = max(last_year, int(f'20{expirationDate[0:2]}'))
-                            years.append(int(f'20{expirationDate[0:2]}'))
-                            years = sorted(set(years))
+            positions_details = myRedis.return_details(f"My:{last_three}:positions_details") or {}
+            positions_list = positions_details.get("securitiesAccount", {}).get("positions", [])
+            for each in positions_list:
+                if each.get("instrument", {}).get("assetType") == "OPTION":
+                    if each["instrument"].get("underlyingSymbol") == displayStock:
+                        optionSymbol = each["instrument"]["symbol"]
+                        strike = float(optionSymbol[13:21]) / 1000
+                        highPrice = max(highPrice, strike)
+                        lowPrice = min(lowPrice, strike)
+                        expirationDate = optionSymbol[6:12]
+                        largestDate = str(max(int(largestDate), int(expirationDate)))
+                        last_year = max(last_year, int(f'20{expirationDate[0:2]}'))
+                        years.append(int(f'20{expirationDate[0:2]}'))
+                        years = sorted(set(years))
 
             if displayStock is None:
                 all_option_dates = {}
                 stock_history_candles = []
             else:
-                all_option_dates = (myRedis.return_details("All:stock_option_dates") or {}).get(displayStock, {})
-                stock_history = myRedis.return_details("My:stock_history") or stock_history
-                stock_history_candles = stock_history.get(displayStock, {}).get('candles', [])
+                option_dates_map = myRedis.return_details("All:stock_option_dates") or {}
+                all_option_dates = option_dates_map.get(displayStock, {})
+                raw_candles = stock_history.get(displayStock, {}).get('candles', [])
+                # Keep only candles from the last 1 year (365 days)
+                stock_history_candles = [
+                    c for c in raw_candles if c.get('datetime', 0) >= one_year_ago_ms
+                ]
 
-            # Compute oldest timestamp from the current stock's candles (fallback to default_timecheck)
-            timecheck = int(datetime.datetime.now().timestamp()*1000)
-            if stock_history_candles:
-                for each in stock_history_candles:
-                    if each['datetime'] < timecheck:
-                        timecheck = each['datetime']
-            else:
-                timecheck = default_timecheck
-
-            stockList = [redisFilterData[each] for each in redisFilterData]
-            if 'Name' in args.sort:
-                stocksSorted = sorted(stockList, key=lambda item: item["symbol"])
-            elif 'Percent' in args.sort:
-                stocksSorted = sorted(stockList, key=lambda item: item["change_percent"])
-
-            background = (0,0,0)
+            timecheck = int(datetime.datetime.now().timestamp() * 1000)
+            for each in stock_history_candles:
+                if each['datetime'] < timecheck:
+                    timecheck = each['datetime']
+                if highPrice > 0:
+                    highPrice = max(highPrice, each.get('high', highPrice))
+                if lowPrice > 0:
+                    lowPrice = min(lowPrice, each.get('low', lowPrice))
 
             ################################################################
-            # THIS IS WHERE WE VISUALIZE THE DATA ON THE SCREEN
+            # VISUALIZE DATA ON SCREEN
             ################################################################
+            oldest_date = {}
+            pygame.draw.rect(display_surface, background, (0, 0, surface_x, surface_y), width=0)
+            pygame.draw.rect(display_surface, (100, 100, 0), (50, 20, surface_x - 70, surface_y - 60), width=2)
 
-            oldest_date = {}             
-            pygame.draw.rect(display_surface, background, (0,0,surface_x,surface_y),width=0)
-            pygame.draw.rect(display_surface, (100,100,0), (50,20,surface_x-50-20,surface_y-20-40),width=2)
-            
-            test_x += moving_x
-            test_y += moving_y
-
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            font = load_font(15)
             textProgram = font.render("Stock History", True, white, background)
             textProgramRect = textProgram.get_rect()
-            textProgramRect.centerx = 400 * surface_x / 800 
+            textProgramRect.centerx = 400 * surface_x / 800
             textProgramRect.centery = 10 * surface_y / 480
             display_surface.blit(textProgram, textProgramRect)
 
             # Stock, top left
-            font = pygame.font.Font('freesansbold.ttf', 15)
-            textStock = font.render(f"{displayStock}", True, yellow, background)
+            textStock = font.render(f"{displayStock or 'Loading...'}", True, yellow, background)
             textStockRect = textStock.get_rect()
-            textStockRect.left = 5 * surface_x / 800 
+            textStockRect.left = 5 * surface_x / 800
             textStockRect.centery = 10 / 480 * surface_y
             display_surface.blit(textStock, textStockRect)
 
-            # high price, on the top
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            # High price, top left
             textPriceHigh = font.render(f"{highPrice:.2f}", True, white, background)
             textPriceHighRect = textPriceHigh.get_rect()
-            textPriceHighRect.left = 5 * surface_x / 800 
+            textPriceHighRect.left = 5 * surface_x / 800
             textPriceHighRect.centery = 35 / 480 * surface_y
             display_surface.blit(textPriceHigh, textPriceHighRect)
 
-            # low price, on the bottom
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            # Low price, bottom left
             textPriceLow = font.render(f"{lowPrice:.2f}", True, white, background)
             textPriceLowRect = textPriceLow.get_rect()
-            textPriceLowRect.left = 5 * surface_x / 800 
+            textPriceLowRect.left = 5 * surface_x / 800
             textPriceLowRect.centery = 425 / 480 * surface_y
             display_surface.blit(textPriceLow, textPriceLowRect)
 
-            # 52-week high line & label
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            # 52-week high
             textPrice52High = font.render(f"{stock_52_week_high:.2f}", True, cyan, background)
             textPrice52HighRect = textPrice52High.get_rect()
             if highPrice - lowPrice != 0:
                 textPrice52HighRect.centery = textPriceLowRect.centery + (stock_52_week_high - lowPrice) * (textPriceHighRect.centery - textPriceLowRect.centery) / (highPrice - lowPrice)
             else:
-                textPrice52HighRect.centery = textPriceLowRect.centery
-
-            textPrice52HighRect.left = 5 * surface_x / 800 
+                textPrice52HighRect.centery = textPriceHighRect.centery
+            textPrice52HighRect.left = 5 * surface_x / 800
             display_surface.blit(textPrice52High, textPrice52HighRect)
             leftside = int(50 * surface_x / 800)
             rightside = int(778 * surface_x / 800)
-            step52 = max(1, rightside // max(1, int(80 * surface_x / 800)))
-            for xskip in range(leftside, rightside, step52):
-                pygame.draw.line(display_surface, cyan, (xskip, textPrice52HighRect.centery), (xskip+(5 * surface_x / 800), textPrice52HighRect.centery), 1)
+            step_52 = max(1, rightside // max(1, int(80 * surface_x / 800)))
+            for xskip in range(leftside, rightside, step_52):
+                pygame.draw.line(display_surface, cyan, (xskip, textPrice52HighRect.centery), (xskip + (5 * surface_x / 800), textPrice52HighRect.centery), 1)
 
-            # 52-week low line & label
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            # 52-week low
             textPrice52Low = font.render(f"{stock_52_week_low:.2f}", True, cyan, background)
             textPrice52LowRect = textPrice52Low.get_rect()
             if highPrice - lowPrice != 0:
@@ -486,45 +475,41 @@ if __name__ == '__main__':
                 textPrice52LowRect.centery = textPriceLowRect.centery
             textPrice52LowRect.left = 5
             display_surface.blit(textPrice52Low, textPrice52LowRect)
-            for xskip in range(leftside, rightside, step52):
-                pygame.draw.line(display_surface, cyan, (xskip, textPrice52LowRect.centery), (xskip+(5 * surface_x / 800), textPrice52LowRect.centery), 1)
+            for xskip in range(leftside, rightside, step_52):
+                pygame.draw.line(display_surface, cyan, (xskip, textPrice52LowRect.centery), (xskip + (5 * surface_x / 800), textPrice52LowRect.centery), 1)
 
-            # current price, proportional to the high and low price
-            font = pygame.font.Font('freesansbold.ttf', 15)
+            # Current price
             textPriceCur = font.render(f"{currentPrice:.2f}", True, yellow, background)
             textPriceCurRect = textPriceCur.get_rect()
             if highPrice - lowPrice != 0:
                 textPriceCurRect.centery = textPriceLowRect.centery + (currentPrice - lowPrice) * (textPriceHighRect.centery - textPriceLowRect.centery) / (highPrice - lowPrice)
             else:
-                textPriceCurRect.centery = textPriceLowRect.centery
+                textPriceCurRect.centery = (textPriceHighRect.centery + textPriceLowRect.centery) / 2
             textPriceCurRect.left = 5
             display_surface.blit(textPriceCur, textPriceCurRect)
-            stepCur = max(1, rightside // max(1, int(30 * surface_x / 800)))
-            for xskip in range(leftside, rightside, stepCur):
-                pygame.draw.line(display_surface, yellow, (xskip, textPriceCurRect.centery), (xskip+(10 * surface_x / 800), textPriceCurRect.centery), 1)
+            step_cur = max(1, rightside // max(1, int(30 * surface_x / 800)))
+            for xskip in range(leftside, rightside, step_cur):
+                pygame.draw.line(display_surface, yellow, (xskip, textPriceCurRect.centery), (xskip + (10 * surface_x / 800), textPriceCurRect.centery), 1)
 
-            # Current date, on the right
-            font = pygame.font.Font('freesansbold.ttf', 15)
-            today = datetime.date.today()
-            current_date = {}
-            current_date['month'] = today.month
-            current_date['day'] = today.day
-            current_date['year'] = today.year
-            current_date['timestamp'] = int(datetime.datetime(today.year, today.month, today.day, 0,0,0).timestamp()*1000)
+            # Current date, bottom right
+            current_date = {
+                'month': today.month,
+                'day': today.day,
+                'year': today.year,
+                'timestamp': int(datetime.datetime(today.year, today.month, today.day, 0, 0, 0).timestamp() * 1000)
+            }
             textDate0 = font.render(f"{current_date['month']}/{current_date['day']}", True, white, background)
             textDateRect0 = textDate0.get_rect()
             textDateRect0.center = (780 * surface_x / 800, 450 / 480 * surface_y)
             current_date['x'] = textDateRect0.centerx
             display_surface.blit(textDate0, textDateRect0)
 
-            # Earliest date, on the left
-            font = pygame.font.Font('freesansbold.ttf', 15)
-            first_date = datetime.datetime.fromtimestamp(timecheck/1000)
-
+            # Earliest date, bottom left
+            first_date = datetime.datetime.fromtimestamp(timecheck / 1000)
             oldest_date['month'] = first_date.month
             oldest_date['day'] = first_date.day
             oldest_date['year'] = first_date.year
-            oldest_date['timestamp'] = int(first_date.timestamp()*1000)
+            oldest_date['timestamp'] = int(first_date.timestamp() * 1000)
 
             textDateN = font.render(f"{oldest_date['month']}/{oldest_date['day']}", True, white, background)
             textDateRectN = textDateN.get_rect()
@@ -532,6 +517,7 @@ if __name__ == '__main__':
             oldest_date['x'] = textDateRectN.centerx
             display_surface.blit(textDateN, textDateRectN)
 
+            # Plot historical candles
             time_span = current_date['timestamp'] - oldest_date['timestamp']
             for each_candle in stock_history_candles:
                 if time_span != 0:
@@ -545,73 +531,62 @@ if __name__ == '__main__':
                     circley_high = textPriceLowRect.centery + (each_candle['high'] - lowPrice) * (textPriceHighRect.centery - textPriceLowRect.centery) / (highPrice - lowPrice)
                     circley_low = textPriceLowRect.centery + (each_candle['low'] - lowPrice) * (textPriceHighRect.centery - textPriceLowRect.centery) / (highPrice - lowPrice)
                 else:
-                    circley_close = textPriceLowRect.centery 
-                    circley_open = textPriceLowRect.centery 
-                    circley_high = textPriceLowRect.centery 
-                    circley_low = textPriceLowRect.centery 
+                    circley_close = textPriceLowRect.centery
+                    circley_open = textPriceLowRect.centery
+                    circley_high = textPriceLowRect.centery
+                    circley_low = textPriceLowRect.centery
 
                 circleSize = 3
-                circleColor = (128,128,128)
-                pygame.draw.circle(display_surface, circleColor, (circlex,circley_high), circleSize, draw_top_left=0, draw_top_right=0, draw_bottom_left=1, draw_bottom_right=1)
-                pygame.draw.circle(display_surface, circleColor, (circlex,circley_low), circleSize, draw_top_left=1, draw_top_right=1, draw_bottom_left=0, draw_bottom_right=0)
+                circleColor = (128, 128, 128)
+                pygame.draw.circle(display_surface, circleColor, (circlex, circley_high), circleSize, draw_top_left=0, draw_top_right=0, draw_bottom_left=1, draw_bottom_right=1)
+                pygame.draw.circle(display_surface, circleColor, (circlex, circley_low), circleSize, draw_top_left=1, draw_top_right=1, draw_bottom_left=0, draw_bottom_right=0)
                 pygame.draw.line(display_surface, circleColor, (circlex, circley_high), (circlex, circley_low), 1)
                 if each_candle['close'] > each_candle['open']:
-                    circleColor = (0,255,0)
+                    circleColor = (0, 255, 0)
                 elif each_candle['close'] < each_candle['open']:
-                    circleColor = (255,0,0)
-                pygame.draw.circle(display_surface, circleColor, (circlex,circley_close), circleSize, draw_top_left=0, draw_top_right=1, draw_bottom_left=0, draw_bottom_right=1)
-                pygame.draw.circle(display_surface, circleColor, (circlex,circley_open), circleSize, draw_top_left=1, draw_top_right=0, draw_bottom_left=1, draw_bottom_right=0)
+                    circleColor = (255, 0, 0)
+                pygame.draw.circle(display_surface, circleColor, (circlex, circley_close), circleSize, draw_top_left=0, draw_top_right=1, draw_bottom_left=0, draw_bottom_right=1)
+                pygame.draw.circle(display_surface, circleColor, (circlex, circley_open), circleSize, draw_top_left=1, draw_top_right=0, draw_bottom_left=1, draw_bottom_right=0)
 
+            # Status overlays
             if args.equity and args.equity[0] is not None:
+                font2 = load_font(30)
+                x, y = display_surface.get_size()
+
                 if time.time() - textPortfolioSetTime < time_to_show_text:
-                    font2 = pygame.font.Font('freesansbold.ttf', 30)
                     textPortfolio = font2.render(f'Portfolio shown is {args.portfolio[0]}', True, yellow, background)
                     textPortfolioRect = textPortfolio.get_rect()
-                    x, y = display_surface.get_size()
-                    cx = x * 2/3
-                    PortfolioOption = {'All':1,'Stocks':2,'Options':3,'Both':4,'Speculation':5,'Others':6}
-                    cy = y * PortfolioOption[args.portfolio[0]]/7
-                    textPortfolioRect.center = (cx, cy)
+                    PortfolioOption = {'All': 1, 'Stocks': 2, 'Options': 3, 'Both': 4, 'Speculation': 5, 'Others': 6}
+                    textPortfolioRect.center = (x * 2 / 3, y * PortfolioOption[args.portfolio[0]] / 7)
                     display_surface.blit(textPortfolio, textPortfolioRect)
 
                 if time.time() - textSortSetTime < time_to_show_text:
-                    font2 = pygame.font.Font('freesansbold.ttf', 30)
                     textSort = font2.render(f'Sort by {args.sort[0]}', True, yellow, background)
                     textSortRect = textSort.get_rect()
-                    x, y = display_surface.get_size()
-                    cx = x * 1/3
-                    SortOption = {'Name':3,'Percent':4}
-                    cy = y * SortOption[args.sort[0]]/7
-                    textSortRect.center = (cx, cy)
+                    SortOption = {'Name': 3, 'Percent': 4}
+                    textSortRect.center = (x * 1 / 3, y * SortOption[args.sort[0]] / 7)
                     display_surface.blit(textSort, textSortRect)
 
                 if time.time() - textAutoCheckTime < time_to_show_text:
-                    font2 = pygame.font.Font('freesansbold.ttf', 30)
-                    textSort = font2.render(f'Auto scrolling: {args.auto[0]}', True, yellow, background)
-                    textSortRect = textSort.get_rect()
-                    x, y = display_surface.get_size()
-                    cx = x * 1/3
-                    SortOption = {'Yes':3,'No':4,'Sync':5}
-                    cy = y * SortOption[args.auto[0]]/7
-                    textSortRect.center = (cx, cy)
-                    display_surface.blit(textSort, textSortRect)
+                    textAuto = font2.render(f'Auto scrolling: {args.auto[0]}', True, yellow, background)
+                    textAutoRect = textAuto.get_rect()
+                    AutoOption = {'Yes': 3, 'No': 4, 'Sync': 5}
+                    textAutoRect.center = (x * 1 / 3, y * AutoOption[args.auto[0]] / 7)
+                    display_surface.blit(textAuto, textAutoRect)
 
                 if time.time() - textStockSetTime < time_to_show_text and args.equity[0] in equities:
-                    font2 = pygame.font.Font('freesansbold.ttf', 30)
-                    textSort = font2.render(f'Now showing {args.equity[0]}', True, yellow, background)
-                    textSortRect = textSort.get_rect()
-                    x, y = display_surface.get_size()
-                    cx = x * 1/2
-                    cy = y * (equities.index(args.equity[0])+1)/(len(equities)+1)
-                    textSortRect.center = (cx, cy)
-                    display_surface.blit(textSort, textSortRect)
+                    textStockOverlay = font2.render(f'Now showing {args.equity[0]}', True, yellow, background)
+                    textStockOverlayRect = textStockOverlay.get_rect()
+                    cy = y * (equities.index(args.equity[0]) + 1) / (len(equities) + 1)
+                    textStockOverlayRect.center = (x * 1 / 2, cy)
+                    display_surface.blit(textStockOverlay, textStockOverlayRect)
 
             pygame.display.update()
 
             moving_x = 0
             moving_y = 0
-
             action = 0
+
             for event in pygame.event.get():
                 if event.type == pygame.VIDEORESIZE:
                     surface_x, surface_y = event.size
@@ -619,56 +594,42 @@ if __name__ == '__main__':
                     print('Resized to', surface_x, surface_y)
 
                 if event.type == pygame.MOUSEBUTTONDOWN:
-                    if pygame.mouse.get_pressed()[0]:
+                    if event.button == 1:
                         action = 6
                         prYellow("Left mouse button clicked")
-                    if pygame.mouse.get_pressed()[1]:
+                    elif event.button == 2:
                         action = 21
                         prYellow("Middle mouse button clicked")
-                    if pygame.mouse.get_pressed()[2]:
+                    elif event.button == 3:
                         action = -1
                         prYellow("Right mouse button clicked")
+
                 if event.type == pygame.MOUSEWHEEL:
                     if event.y < 0:
                         action = 22
                         prYellow("Wheel rolled down")
-                    if event.y > 0:
+                    elif event.y > 0:
                         action = 21
                         prYellow("Wheel rolled up")
+
                 if event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_UP:
                         moving_y = -1
-                        prYellow("Up key pressed")
-                    if event.key == pygame.K_DOWN:
+                    elif event.key == pygame.K_DOWN:
                         moving_y = 1
-                        prYellow("Down key pressed")
-                    if event.key == pygame.K_LEFT:  
+                    elif event.key == pygame.K_LEFT:
                         moving_x = -1
-                        prYellow("Left key pressed")
-                    if event.key == pygame.K_RIGHT:
+                    elif event.key == pygame.K_RIGHT:
                         moving_x = 1
-                        prYellow("Right key pressed")
-
-                    if event.key == pygame.K_1:
+                    elif event.key == pygame.K_1:
                         action = 1
-                        prYellow("1 key pressed")
-                    if event.key == pygame.K_2:
-                        if event.mod & pygame.KMOD_LSHIFT or event.mod & pygame.KMOD_RSHIFT:
-                            action = 22
-                            prYellow("shift 2 key pressed")
-                        else:
-                            action = 21
-                            prYellow("2 key pressed")
-                    if event.key == pygame.K_3:
-                        if event.mod & pygame.KMOD_LSHIFT or event.mod & pygame.KMOD_RSHIFT:
-                            action = 32
-                            prYellow("shift 3 key pressed")
-                        else:
-                            action = 31
-                            prYellow("3 key pressed")
-                    if event.key == pygame.K_ESCAPE:
+                    elif event.key == pygame.K_2:
+                        action = 22 if (event.mod & pygame.KMOD_LSHIFT or event.mod & pygame.KMOD_RSHIFT) else 21
+                    elif event.key == pygame.K_3:
+                        action = 32 if (event.mod & pygame.KMOD_LSHIFT or event.mod & pygame.KMOD_RSHIFT) else 31
+                    elif event.key == pygame.K_ESCAPE:
                         action = -1
-                        prYellow("Escape key pressed")
+
                 if event.type == pygame.QUIT:
                     prGreen("Quit event detected")
                     action = -1
@@ -678,7 +639,7 @@ if __name__ == '__main__':
                 if 'Name' in args.sort:
                     args.sort = ['Percent']
                     prGreen("Now sorting by Percent")
-                elif 'Percent' in args.sort:
+                else:
                     args.sort = ['Name']
                     prGreen("Now sorting by Name")
 
@@ -704,61 +665,44 @@ if __name__ == '__main__':
 
             if action == 31:
                 textPortfolioSetTime = time.time()
-                if 'All' in args.portfolio:
-                    args.portfolio = ['Stocks']
-                elif 'Stocks' in args.portfolio:
-                    args.portfolio = ['Options']
-                elif 'Options' in args.portfolio:
-                    args.portfolio = ['Both']
-                elif 'Both' in args.portfolio:
-                    args.portfolio = ['Speculation']
-                elif 'Speculation' in args.portfolio:
-                    args.portfolio = ['Others']
-                elif 'Others' in args.portfolio:
-                    args.portfolio = ['All']
+                order = ['All', 'Stocks', 'Options', 'Both', 'Speculation', 'Others']
+                next_idx = (order.index(args.portfolio[0]) + 1) % len(order)
+                args.portfolio = [order[next_idx]]
                 prGreen(f"Now showing {args.portfolio[0]}")
 
             if action == 32:
                 textPortfolioSetTime = time.time()
-                if 'Others' in args.portfolio:
-                    args.portfolio = ['Speculation']
-                elif 'Speculation' in args.portfolio:
-                    args.portfolio = ['Both']
-                elif 'Both' in args.portfolio:
-                    args.portfolio = ['Options']
-                elif 'Options' in args.portfolio:
-                    args.portfolio = ['Stocks']
-                elif 'Stocks' in args.portfolio:
-                    args.portfolio = ['All']
-                elif 'All' in args.portfolio:
-                    args.portfolio = ['Others']
+                order = ['All', 'Stocks', 'Options', 'Both', 'Speculation', 'Others']
+                prev_idx = (order.index(args.portfolio[0]) - 1) % len(order)
+                args.portfolio = [order[prev_idx]]
                 prGreen(f"Now showing {args.portfolio[0]}")
 
-            if action == 21:
+            if action == 21 and equities and args.equity and args.equity[0] in equities:
                 textStockSetTime = time.time()
                 last_stock_change_time = time.time()
-                if equities and args.equity and args.equity[0] in equities:
-                    index = (equities.index(args.equity[0]) + 1) % len(equities)
-                    args.equity = [equities[index]]
-                    prGreen(f"Now showing {args.equity[0]}")
+                index = (equities.index(args.equity[0]) + 1) % len(equities)
+                args.equity = [equities[index]]
+                prGreen(f"Now showing {args.equity[0]}")
 
-            if action == 22:
+            if action == 22 and equities and args.equity and args.equity[0] in equities:
                 textStockSetTime = time.time()
                 last_stock_change_time = time.time()
-                if equities and args.equity and args.equity[0] in equities:
-                    index = (equities.index(args.equity[0]) - 1) % len(equities)
-                    args.equity = [equities[index]]
-                    prGreen(f"Now showing {args.equity[0]}")
+                index = (equities.index(args.equity[0]) - 1) % len(equities)
+                args.equity = [equities[index]]
+                prGreen(f"Now showing {args.equity[0]}")
 
             if action == -1:
                 prGreen("Exiting program")
-                stop_threads.value = True
+                with lock:
+                    stop_threads.value = True
                 done = True
-                print('stop_threads')
-                print(stop_threads.value)
-                print('done')
-                print(done)
-                p1.join()
+                p1.join(timeout=3)
+                if p1.is_alive():
+                    p1.terminate()
+                if ser is not None:
+                    ser.close()
+                if sock is not None:
+                    sock.close()
                 pygame.display.quit()
                 pygame.quit()
 
