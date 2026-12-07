@@ -198,7 +198,7 @@ if __name__ == '__main__':
 
         # Fullscreen only on Linux (Raspberry Pi OS) touchscreens; windowed on macOS
         if current_os == "Linux" and my_screen_size in (21, 22):
-            flags = pygame.FULLSCREEN
+            flags = pygame.FULLSCREEN | pygame.SCALED
             screen_width = 0
             screen_height = 0
             pygame.mouse.set_visible(False)
