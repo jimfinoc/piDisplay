@@ -172,12 +172,11 @@ if __name__ == '__main__':
             print(f"UDP Socket unavailable ({udp_err}). Not communicating via UDP.")
     print()
 
-    # is_mac = sys.platform == "darwin"
-    # if not is_mac:
-    #     os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
+    is_mac = sys.platform == "darwin"
+    if not is_mac:
+        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
 
     pygame.init()
-    # time.sleep(1)
     pygame.display.set_caption("Stock History Viewer")
 
     textPortfolioSetTime = 0.0
