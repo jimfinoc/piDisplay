@@ -173,10 +173,23 @@ if __name__ == '__main__':
     print()
 
     is_mac = sys.platform == "darwin"
-    if not is_mac:
-        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
 
-    pygame.init()
+    if is_mac:
+        # macOS requires full pygame.init() to initialize Cocoa/Quartz events and fonts
+        pygame.init()
+    else:
+        # Raspberry Pi: try Desktop (wayland/x11) first, then Console (kmsdrm)
+        for driver in ("wayland", "x11", "kmsdrm"):
+            os.environ["SDL_VIDEODRIVER"] = driver
+            pygame.init()
+            if pygame.display.get_init():
+                print(f"Initialized Pygame on Pi using driver: {driver}")
+                break
+            pygame.quit()
+        else:
+            os.environ.pop("SDL_VIDEODRIVER", None)
+            pygame.init()
+
     pygame.display.set_caption("Stock History Viewer")
 
     textPortfolioSetTime = 0.0
@@ -215,16 +228,15 @@ if __name__ == '__main__':
             print("Looks like you are using a", my_screen)
             print("Your screen size is", primary_size)
 
-            # Fullscreen only on Linux (Raspberry Pi OS) touchscreens; windowed on macOS
-            if current_os == "Linux" and my_screen_size in (21, 22):
+            # Fullscreen only on Linux (Raspberry Pi OS); windowed on macOS
+            if not is_mac:
+                screen_width, screen_height = primary_size
                 flags = pygame.FULLSCREEN | pygame.SCALED | pygame.NOFRAME
-                screen_width = 800
-                screen_height = 480
                 pygame.mouse.set_visible(False)
             else:
-                flags = pygame.RESIZABLE
                 screen_width = 800
                 screen_height = 480
+                flags = pygame.RESIZABLE
 
             display_surface = pygame.display.set_mode((screen_width, screen_height), flags)
             pygame.event.pump()  # Ensure macOS Cocoa/Metal registers and presents the window immediately
