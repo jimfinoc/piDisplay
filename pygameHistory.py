@@ -177,6 +177,7 @@ if __name__ == '__main__':
         os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
 
     pygame.init()
+    time.sleep(1)
     pygame.display.set_caption("Stock History Viewer")
 
     textPortfolioSetTime = 0.0
