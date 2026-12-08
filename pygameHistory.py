@@ -179,7 +179,7 @@ if __name__ == '__main__':
         pygame.init()
     else:
         # Raspberry Pi: try Desktop (wayland/x11) first, then Console (kmsdrm)
-        for driver in ("wayland", "x11", "kmsdrm"):
+        for driver in ("wayland", "x11"):
             os.environ["SDL_VIDEODRIVER"] = driver
             pygame.init()
             if pygame.display.get_init():
