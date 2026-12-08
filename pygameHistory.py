@@ -10,6 +10,7 @@ import json
 import copy
 import argparse
 import os
+import sys
 from dotenv import load_dotenv
 
 load_dotenv(".env")
@@ -170,6 +171,10 @@ if __name__ == '__main__':
         except Exception as udp_err:
             print(f"UDP Socket unavailable ({udp_err}). Not communicating via UDP.")
     print()
+
+    is_mac = sys.platform == "darwin"
+    if not is_mac:
+        os.environ["SDL_VIDEODRIVER"] = "kmsdrm"
 
     pygame.init()
     pygame.display.set_caption("Stock History Viewer")
